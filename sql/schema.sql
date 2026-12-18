@@ -3,9 +3,10 @@
 
 
 CREATE TABLE IF NOT EXISTS dim_fund (
+
     amfi_code INTEGER PRIMARY KEY,
-    scheme_name TEXT,
-    fund_house TEXT,
+    scheme_name TEXT NOT NULL,
+    fund_house TEXT NOT NULL,
     category TEXT,
     plan TEXT,
     risk_grade TEXT
@@ -69,3 +70,16 @@ CREATE TABLE IF NOT EXISTS fact_aum (
     aum_crore REAL,
     num_schemes INTEGER
 );
+
+
+CREATE INDEX IF NOT EXISTS idx_nav_amfi
+ON fact_nav(amfi_code);
+
+CREATE INDEX IF NOT EXISTS idx_nav_date
+ON fact_nav(date);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_investor
+ON fact_transactions(investor_id);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_state
+ON fact_transactions(state);
