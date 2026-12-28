@@ -1,5 +1,9 @@
 venv/
 __pycache__/
+*.pyc
 .DS_Store
-.env
 .ipynb_checkpoints/
+.env
+*.log
+logs/
+reports/investor_analysis/sip_continuity.csv

@@ -1,88 +1,64 @@
+"""Clean scheme performance data and report range anomalies."""
+
+import logging
+from pathlib import Path
+
 import pandas as pd
-import os
+
+BASE_DIR = Path(__file__).resolve().parent
+RAW_DIR = BASE_DIR / "data" / "raw"
+PROCESSED_DIR = BASE_DIR / "data" / "processed"
+
+logger = logging.getLogger(__name__)
 
 
-df = pd.read_csv(
-    "data/raw/1788499985420-bb134abf-07_scheme_performance.csv"
-)
-
-print("Original Shape:", df.shape)
-
-
-text_columns = [
-    'scheme_name',
-    'fund_house',
-    'category',
-    'plan',
-    'risk_grade'
-]
-
-for col in text_columns:
-    df[col] = df[col].astype(str).str.strip()
-
-numeric_columns = [
-    'return_1yr_pct',
-    'return_3yr_pct',
-    'return_5yr_pct',
-    'benchmark_3yr_pct',
-    'alpha',
-    'beta',
-    'sharpe_ratio',
-    'sortino_ratio',
-    'std_dev_ann_pct',
-    'max_drawdown_pct',
-    'aum_crore',
-    'expense_ratio_pct',
-    'morningstar_rating'
-]
-
-for col in numeric_columns:
-    df[col] = pd.to_numeric(df[col], errors='coerce')
+def clean(df):
+    """Return a cleaned copy of the raw data."""
+    df = df.copy()
+    for col in ["scheme_name", "fund_house", "category", "plan", "risk_grade"]:
+        df[col] = df[col].astype(str).str.strip()
+    numeric_columns = [
+        "return_1yr_pct",
+        "return_3yr_pct",
+        "return_5yr_pct",
+        "benchmark_3yr_pct",
+        "alpha",
+        "beta",
+        "sharpe_ratio",
+        "sortino_ratio",
+        "std_dev_ann_pct",
+        "max_drawdown_pct",
+        "aum_crore",
+        "expense_ratio_pct",
+        "morningstar_rating",
+    ]
+    for col in numeric_columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.drop_duplicates(subset=["amfi_code"])
+    checks = {
+        "expense ratio outside 0.1-2.5%": ~df["expense_ratio_pct"].between(0.1, 2.5),
+        "negative Sharpe ratio": df["sharpe_ratio"] < 0,
+        "invalid Morningstar rating": ~df["morningstar_rating"].between(1, 5),
+        "negative AUM": df["aum_crore"] < 0,
+    }
+    for label, mask in checks.items():
+        if mask.any():
+            logger.warning("%s: %d row(s)", label, mask.sum())
+    return df
 
 
-df = df.drop_duplicates(subset=['amfi_code'])
+def main():
+    """Read the raw file, clean it and save the result."""
+    df = pd.read_csv(RAW_DIR / "1788499985420-bb134abf-07_scheme_performance.csv")
+    logger.info("Input shape: %s", df.shape)
+    result = clean(df)
+    if result.empty:
+        raise ValueError("Cleaning removed every row; output not written")
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    result.to_csv(PROCESSED_DIR / "clean_performance.csv", index=False)
+    logger.info("Saved clean_performance.csv: %s", result.shape)
 
 
-print("\nMissing Values:")
-print(df.isnull().sum())
-
-
-print("\nExpense Ratio Outside 0.1%-2.5%:")
-print(
-    df[
-        (df['expense_ratio_pct'] < 0.1) |
-        (df['expense_ratio_pct'] > 2.5)
-    ][['scheme_name', 'expense_ratio_pct']]
-)
-
-
-print("\nNegative Sharpe Ratios:")
-print(df[df['sharpe_ratio'] < 0][
-    ['scheme_name', 'sharpe_ratio']
-])
-
-
-print("\nInvalid Morningstar Ratings:")
-print(df[
-    ~df['morningstar_rating'].between(1, 5)
-][['scheme_name', 'morningstar_rating']])
-
-
-print("\nInvalid AUM:")
-print(df[df['aum_crore'] < 0].shape[0])
-
-
-os.makedirs("data/processed", exist_ok=True)
-
-df.to_csv(
-    "data/processed/clean_performance.csv",
-    index=False
-)
-
-print("\nCleaning Completed!")
-print("Final Shape:", df.shape)
-
-print("\nCleaned Data Preview:")
-print(df.head())
-
-print("\nSaved: data/processed/clean_performance.csv")
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+    main()

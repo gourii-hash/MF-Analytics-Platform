@@ -1,76 +1,24 @@
-import pandas as pd
-from sqlalchemy import create_engine, event
+"""Load cleaned datasets into the SQLite star schema.
+
+Existing rows are replaced inside one transaction, so reruns never duplicate.
+"""
+
+import logging
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
-# Project paths
+import pandas as pd
+from sqlalchemy import create_engine, event
+
 BASE_DIR = Path(__file__).resolve().parent
 RAW_DIR = BASE_DIR / "data" / "raw"
 PROCESSED_DIR = BASE_DIR / "data" / "processed"
-
 DB_PATH = BASE_DIR / "mf_analytics.db"
-
-# Database connection
-engine = create_engine(f"sqlite:///{DB_PATH}")
-
-@event.listens_for(engine, "connect")
-def enable_foreign_keys(dbapi_connection, connection_record):
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.close()
-
-
-print("\n" + "=" * 60)
-print("MF ANALYTICS PLATFORM - ETL PIPELINE")
-print("=" * 60)
-
-
-# 1. Read datasets
-fund = pd.read_csv(
-    RAW_DIR / "1788499983024-b042c300-01_fund_master.csv"
-)
-
-nav = pd.read_csv(PROCESSED_DIR / "clean_nav.csv")
-
-transactions = pd.read_csv(
-    PROCESSED_DIR / "clean_transactions.csv"
-)
-
-performance = pd.read_csv(
-    PROCESSED_DIR / "clean_performance.csv"
-)
-
-aum = pd.read_csv(PROCESSED_DIR / "clean_aum.csv")
-
-
-# 2. Prepare dimension table
-dim_fund = fund[
-    [
-        "amfi_code",
-        "scheme_name",
-        "fund_house",
-        "category",
-        "plan",
-        "risk_category"
-    ]
-].rename(columns={
-    "risk_category": "risk_grade"
-})
-
-
-# 3. Prepare NAV table
-fact_nav = nav[
-    [
-        "amfi_code",
-        "date",
-        "nav",
-        "daily_return"
-    ]
-]
-
-
-# 4. Prepare transactions table
-fact_transactions = transactions[
-    [
+SCHEMA_PATH = BASE_DIR / "sql" / "schema.sql"
+COLUMNS = {
+    "fact_nav": ["amfi_code", "date", "nav", "daily_return"],
+    "fact_transactions": [
         "investor_id",
         "transaction_date",
         "amfi_code",
@@ -83,14 +31,9 @@ fact_transactions = transactions[
         "gender",
         "annual_income_lakh",
         "payment_mode",
-        "kyc_status"
-    ]
-]
-
-
-# 5. Prepare performance table
-fact_performance = performance[
-    [
+        "kyc_status",
+    ],
+    "fact_performance": [
         "amfi_code",
         "return_1yr_pct",
         "return_3yr_pct",
@@ -104,98 +47,87 @@ fact_performance = performance[
         "max_drawdown_pct",
         "aum_crore",
         "expense_ratio_pct",
-        "morningstar_rating"
-    ]
-]
-
-
-# 6. Prepare AUM table
-fact_aum = aum[
-    [
-        "date",
-        "fund_house",
-        "aum_lakh_crore",
-        "aum_crore",
-        "num_schemes"
-    ]
-]
-
-
-# 7. Validate data
-print("\nChecking data...")
-
-assert dim_fund["amfi_code"].notna().all()
-assert dim_fund["amfi_code"].is_unique
-
-fund_codes = set(dim_fund["amfi_code"])
-
-for name, df in [
-    ("NAV", fact_nav),
-    ("Transactions", fact_transactions),
-    ("Performance", fact_performance)
-]:
-    missing_codes = set(df["amfi_code"].dropna()) - fund_codes
-
-    if missing_codes:
-        raise ValueError(
-            f"{name} contains AMFI codes missing from fund master: "
-            f"{list(missing_codes)[:10]}"
-        )
-
-print("Data validation successful!")
-
-
-# 8. Load data into database
-tables = {
-    "dim_fund": dim_fund,
-    "fact_nav": fact_nav,
-    "fact_transactions": fact_transactions,
-    "fact_performance": fact_performance,
-    "fact_aum": fact_aum
+        "morningstar_rating",
+    ],
+    "fact_aum": ["date", "fund_house", "aum_lakh_crore", "aum_crore", "num_schemes"],
 }
 
+logger = logging.getLogger(__name__)
 
-# Delete old data and reload to avoid duplicates
-with engine.begin() as connection:
 
-    connection.exec_driver_sql("DELETE FROM fact_nav")
-    connection.exec_driver_sql("DELETE FROM fact_transactions")
-    connection.exec_driver_sql("DELETE FROM fact_performance")
-    connection.exec_driver_sql("DELETE FROM fact_aum")
-    connection.exec_driver_sql("DELETE FROM dim_fund")
-
-    for table_name, df in tables.items():
-
-        df.to_sql(
-            table_name,
-            connection,
-            if_exists="append",
-            index=False
+def build_tables():
+    """Read the input files and select the columns for each table."""
+    fund = pd.read_csv(RAW_DIR / "1788499983024-b042c300-01_fund_master.csv")
+    sources = {
+        "fact_nav": "clean_nav.csv",
+        "fact_transactions": "clean_transactions.csv",
+        "fact_performance": "clean_performance.csv",
+        "fact_aum": "clean_aum.csv",
+    }
+    dim_columns = ["amfi_code", "scheme_name", "fund_house", "category", "plan"]
+    tables = {
+        "dim_fund": fund[dim_columns + ["risk_category"]].rename(
+            columns={"risk_category": "risk_grade"}
         )
-
-        print(
-            f"Loaded {len(df):,} records into {table_name}"
-        )
-
-
-# 9. Verify database
-print("\n" + "=" * 60)
-print("DATABASE VERIFICATION")
-print("=" * 60)
-
-with engine.connect() as connection:
-
-    for table_name in tables:
-
-        result = connection.exec_driver_sql(
-            f"SELECT COUNT(*) FROM {table_name}"
-        )
-
-        count = result.scalar()
-
-        print(f"{table_name}: {count:,} records")
+    }
+    for table, filename in sources.items():
+        tables[table] = pd.read_csv(PROCESSED_DIR / filename)[COLUMNS[table]]
+    return tables
 
 
-print("\nETL PIPELINE COMPLETED SUCCESSFULLY!")
+def validate(tables):
+    """Raise ValueError if keys are invalid or a table is empty."""
+    codes = tables["dim_fund"]["amfi_code"]
+    if codes.isna().any() or not codes.is_unique:
+        raise ValueError("dim_fund.amfi_code must be present and unique")
+    for name, df in tables.items():
+        if df.empty:
+            raise ValueError(f"{name} is empty")
+        if "amfi_code" in df:
+            missing = set(df["amfi_code"].dropna()) - set(codes)
+            if missing:
+                raise ValueError(
+                    f"{name} has unknown AMFI codes: {sorted(missing)[:10]}"
+                )
 
-engine.dispose()
+
+def create_schema():
+    """Create tables and indexes if they do not exist."""
+    with closing(sqlite3.connect(DB_PATH)) as connection:
+        connection.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
+def enable_foreign_keys(dbapi_connection, _record):
+    """Switch on SQLite foreign key enforcement."""
+    dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
+
+def main():
+    """Validate the data, then replace the database contents."""
+    tables = build_tables()
+    validate(tables)
+    create_schema()
+    engine = create_engine(f"sqlite:///{DB_PATH}")
+    event.listen(engine, "connect", enable_foreign_keys)
+    try:
+        with engine.begin() as connection:
+            # Children are deleted before the dimension they reference.
+            for name in reversed(list(tables)):
+                connection.exec_driver_sql(f"DELETE FROM {name}")
+            for name, df in tables.items():
+                df.to_sql(name, connection, if_exists="append", index=False)
+        with engine.connect() as connection:
+            for name, df in tables.items():
+                count = connection.exec_driver_sql(
+                    f"SELECT COUNT(*) FROM {name}"
+                ).scalar()
+                if count != len(df):
+                    raise RuntimeError(f"{name}: expected {len(df)}, found {count}")
+                logger.info("%s: %d records", name, count)
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+    main()

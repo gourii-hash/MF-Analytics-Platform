@@ -1,62 +1,44 @@
+"""Clean portfolio holdings data."""
+
+import logging
+from pathlib import Path
+
 import pandas as pd
-import os
 
-file_path = "data/raw/1788499982117-e3d6ab98-09_portfolio_holdings.csv"
+BASE_DIR = Path(__file__).resolve().parent
+RAW_DIR = BASE_DIR / "data" / "raw"
+PROCESSED_DIR = BASE_DIR / "data" / "processed"
 
-df = pd.read_csv(file_path)
+logger = logging.getLogger(__name__)
 
-print("Original Shape:", df.shape)
 
-# Convert portfolio date
-df['portfolio_date'] = pd.to_datetime(
-    df['portfolio_date'],
-    errors='coerce'
-)
+def clean(df):
+    """Return a cleaned copy of the raw data."""
+    df = df.copy()
+    df["portfolio_date"] = pd.to_datetime(df["portfolio_date"], errors="coerce")
+    df = df.drop_duplicates()
+    numeric_columns = ["weight_pct", "market_value_cr", "current_price_inr"]
+    for col in numeric_columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna()
+    df = df[(df[numeric_columns] > 0).all(axis=1)].copy()
+    for col in ["stock_symbol", "stock_name", "sector"]:
+        df[col] = df[col].astype(str).str.strip()
+    return df
 
-# Remove duplicates
-df = df.drop_duplicates()
 
-# Convert numeric columns
-numeric_cols = [
-    'weight_pct',
-    'market_value_cr',
-    'current_price_inr'
-]
+def main():
+    """Read the raw file, clean it and save the result."""
+    df = pd.read_csv(RAW_DIR / "1788499982117-e3d6ab98-09_portfolio_holdings.csv")
+    logger.info("Input shape: %s", df.shape)
+    result = clean(df)
+    if result.empty:
+        raise ValueError("Cleaning removed every row; output not written")
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    result.to_csv(PROCESSED_DIR / "clean_holdings.csv", index=False)
+    logger.info("Saved clean_holdings.csv: %s", result.shape)
 
-for col in numeric_cols:
-    df[col] = pd.to_numeric(df[col], errors='coerce')
 
-# Remove invalid records
-df = df.dropna()
-
-df = df[
-    (df['weight_pct'] > 0) &
-    (df['market_value_cr'] > 0) &
-    (df['current_price_inr'] > 0)
-]
-
-# Clean text columns
-text_cols = ['stock_symbol', 'stock_name', 'sector']
-
-for col in text_cols:
-    df[col] = df[col].astype(str).str.strip()
-
-# Check portfolio weights
-print("\nPortfolio Weight Validation:")
-print(df.groupby('amfi_code')['weight_pct'].sum())
-
-# Final checks
-print("\nMissing Values:")
-print(df.isnull().sum())
-
-print("\nFinal Shape:", df.shape)
-
-# Save cleaned dataset
-os.makedirs("data/processed", exist_ok=True)
-
-df.to_csv(
-    "data/processed/clean_holdings.csv",
-    index=False
-)
-
-print("\nSaved: data/processed/clean_holdings.csv")
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+    main()
